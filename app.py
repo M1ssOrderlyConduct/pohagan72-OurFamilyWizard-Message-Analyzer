@@ -41,6 +41,11 @@ from reportlab.lib import colors
 from azure.storage.blob import BlobServiceClient, ContainerClient
 
 # --- Configuration ---
+# Ollama (Local AI) Configuration
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3.5:27b")
+OLLAMA_TIMEOUT = 600  # Local models can be slower, generous timeout
+
 # Azure Blob Storage credentials and container name
 AZURE_STORAGE_CONNECTION_STRING = "InsertYourConnectionString"
 AZURE_STORAGE_CONTAINER_NAME = "tempfiles"
@@ -611,6 +616,99 @@ def call_gemini_flash(input_content, participants, time_period_str, prompt_creat
     return {"error": f"API call failed after {MAX_RETRIES + 1} attempts."}
 
 
+# --- Ollama (Local) API Call Function ---
+
+def call_ollama(input_content, participants, time_period_str, prompt_creator_func):
+    """
+    Calls a local Ollama instance to perform analysis, with retry logic.
+
+    Args:
+        input_content (str): The text content (messages or monthly summaries) to analyze.
+        participants (str): The names of the participants involved.
+        time_period_str (str): A string describing the time period (e.g., "May 2023", "2023").
+        prompt_creator_func (callable): Function to generate the specific prompt.
+
+    Returns:
+        dict: A dictionary containing the parsed JSON analysis,
+              or an error dictionary if the call fails.
+    """
+    print(f"Preparing Ollama call for {time_period_str} using model {OLLAMA_MODEL}...", flush=True)
+
+    prompt = prompt_creator_func(participants, time_period_str, input_content)
+
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "format": "json",
+        "options": {
+            "temperature": 0.2,
+            "num_predict": 16000,
+        }
+    }
+
+    current_wait = INITIAL_WAIT_SECONDS
+    for attempt in range(MAX_RETRIES + 1):
+        print(f"  Attempt {attempt + 1}/{MAX_RETRIES + 1} calling Ollama for {time_period_str}...", flush=True)
+        try:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/chat",
+                json=payload,
+                timeout=OLLAMA_TIMEOUT
+            )
+            response.raise_for_status()
+
+            response_json = response.json()
+            message_content = response_json.get("message", {}).get("content", "")
+
+            if message_content:
+                try:
+                    cleaned_content = message_content.strip().strip('```json').strip('```').strip()
+                    analysis_data = json.loads(cleaned_content)
+                    print(f"  Successfully received and parsed analysis from Ollama for {time_period_str}.", flush=True)
+                    return analysis_data
+                except json.JSONDecodeError as json_err:
+                    print(f"Error: Could not decode JSON response from Ollama for {time_period_str}. Error: {json_err}", flush=True)
+                    print(f"Raw content received:\n{message_content}", flush=True)
+                    return {"error": "Failed to parse Ollama response JSON", "details": f"JSONDecodeError: {json_err}", "raw_content": message_content}
+            else:
+                print(f"Error: Empty response content from Ollama for {time_period_str}.", flush=True)
+                return {"error": "Ollama response content was empty"}
+
+        except requests.exceptions.Timeout:
+            print(f"Error: Timeout during Ollama call attempt {attempt + 1} for {time_period_str} after {OLLAMA_TIMEOUT}s.", flush=True)
+            if attempt < MAX_RETRIES:
+                print(f"  Waiting {current_wait} seconds before retry...", flush=True)
+                time.sleep(current_wait)
+                current_wait += WAIT_INCREMENT_SECONDS
+                continue
+            else:
+                return {"error": f"Ollama Request Timed Out after {MAX_RETRIES + 1} attempts", "details": f"Timeout was {OLLAMA_TIMEOUT}s"}
+
+        except requests.exceptions.ConnectionError as e:
+            print(f"Error: Could not connect to Ollama at {OLLAMA_BASE_URL}: {e}", flush=True)
+            return {"error": "Could not connect to Ollama", "details": f"Is Ollama running at {OLLAMA_BASE_URL}? Error: {e}"}
+
+        except requests.exceptions.RequestException as e:
+            print(f"Error during Ollama call attempt {attempt + 1}: {e}", flush=True)
+            if attempt < MAX_RETRIES:
+                print(f"  Waiting {current_wait} seconds before retry...", flush=True)
+                time.sleep(current_wait)
+                current_wait += WAIT_INCREMENT_SECONDS
+                continue
+            else:
+                return {"error": f"Ollama Request Failed after {MAX_RETRIES + 1} attempts", "details": str(e)}
+
+        except Exception as e:
+            print(f"  An unexpected error occurred during Ollama call attempt {attempt + 1}: {e}", flush=True)
+            import traceback
+            traceback.print_exc()
+            return {"error": f"Unexpected error during Ollama call", "details": str(e)}
+
+    print(f"Ollama call failed for {time_period_str} after all attempts (fallback exit).", flush=True)
+    return {"error": f"Ollama call failed after {MAX_RETRIES + 1} attempts."}
+
+
 # --- PDF Analysis Report Creation ---
 
 def create_analysis_report_pdf(participants, time_period_str, analysis_data, report_type="Monthly",
@@ -660,7 +758,7 @@ def create_analysis_report_pdf(participants, time_period_str, analysis_data, rep
     story.append(Spacer(1, 0.1*inch))
     story.append(Paragraph(f"Report Generated: {datetime.now().strftime('%m/%d/%Y %I:%M %p')}", styles['Normal']))
     if selected_model:
-        model_name_display = "Google Gemini" if selected_model == 'gemini' else "Azure OpenAI"
+        model_name_display = {"gemini": "Google Gemini", "azure": "Azure OpenAI", "ollama": f"Ollama ({OLLAMA_MODEL})"}.get(selected_model, selected_model)
         story.append(Paragraph(f"AI Model Used: {model_name_display}", styles['Normal']))
     story.append(Spacer(1, 0.3*inch))
 
@@ -1005,6 +1103,8 @@ def generate_yearly_report_data_and_pdf(year, monthly_analyses_dict, participant
     year_str = str(year)
     if selected_model == 'azure':
         yearly_analysis_data = call_azure_openai(input_for_ai, participants, year_str, create_yearly_analysis_prompt)
+    elif selected_model == 'ollama':
+        yearly_analysis_data = call_ollama(input_for_ai, participants, year_str, create_yearly_analysis_prompt)
     else: # gemini
         yearly_analysis_data = call_gemini_flash(input_for_ai, participants, year_str, create_yearly_analysis_prompt)
 
@@ -1386,6 +1486,8 @@ def process_one_month(year, month, messages, participants, selected_model, temp_
         print(f"  Requesting {selected_model.upper()} analysis for {month_year_str}...")
         if selected_model == 'azure':
             analysis_data = call_azure_openai(combined_messages, participants, month_year_str, create_analysis_prompt)
+        elif selected_model == 'ollama':
+            analysis_data = call_ollama(combined_messages, participants, month_year_str, create_analysis_prompt)
         else: # gemini
             analysis_data = call_gemini_flash(combined_messages, participants, month_year_str, create_analysis_prompt)
 
@@ -1547,7 +1649,7 @@ def generate_reports():
     start_time = time.time()
     # Get process ID and selected AI model from the form submission
     process_id = request.form.get('process_id')
-    selected_model = request.form.get('ai_model', 'gemini') # Default to gemini if not specified
+    selected_model = request.form.get('ai_model', 'ollama') # Default to ollama (local) if not specified
     temp_file_path = None
     report_temp_dir = None
     zip_buffer = None # Initialize zip_buffer in outer scope
@@ -1751,7 +1853,7 @@ def generate_reports():
         # --- Final Summary and Zipping ---
         end_time = time.time()
         duration = end_time - start_time
-        model_name_display = "Google Gemini" if selected_model == 'gemini' else "Azure OpenAI"
+        model_name_display = {"gemini": "Google Gemini", "azure": "Azure OpenAI", "ollama": f"Ollama ({OLLAMA_MODEL})"}.get(selected_model, selected_model)
         print(f"\n--- Report Generation Process Completed for {process_id} in {duration:.2f}s ---", flush=True)
 
         # --- Calculate Final Statistics for Summary Message ---
